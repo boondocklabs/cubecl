@@ -70,10 +70,12 @@ where
     ///
     /// # Guarantees
     ///
-    /// - `init_set` runs once per initializer type and `id`, until a [`clear`](Self::clear), and
+    /// - `init_set` runs once per initializer type and `id`, until a [`clear`](Self::clear) or a
+    ///   [release for this ID](crate::tune::release_device_tunables), and
     ///   every later call answers the set it built.
     pub fn init<I, Out, Id, F>(&self, id: &ID, init_set: F) -> Arc<TunableSet<AK, I, Out, Id>>
     where
+        ID: Send + Sync + 'static,
         F: Fn() -> TunableSet<AK, I, Out, Id> + 'static + Send + Sync,
         Id: Send + Sync + 'static,
         I: TuneInputs,
@@ -183,6 +185,29 @@ mod tests {
     }
 
     impl AutotuneKey for FakeAutotuneKey {}
+
+    #[test]
+    fn releasing_a_device_drops_its_captured_client() {
+        let tuner = LocalTuner::<FakeAutotuneKey, &str>::new("test");
+        let init = |id, client: Arc<()>| {
+            tuner.init(&id, move || {
+                let client = client.clone();
+                TunableSet::<_, (), ()>::new(
+                    |_: &()| FakeAutotuneKey,
+                    move |_: &FakeAutotuneKey, _: &()| *client,
+                )
+            })
+        };
+        let client = Arc::new(());
+        let weak_client = Arc::downgrade(&client);
+        drop(init("closing", client));
+        let other = Arc::downgrade(&init("running", Arc::new(())));
+
+        assert!(weak_client.upgrade().is_some());
+        crate::tune::release_device_tunables(&"closing");
+        assert!(weak_client.upgrade().is_none());
+        assert!(other.upgrade().is_some());
+    }
 
     #[test]
     fn a_cleared_tuner_plans_its_keys_afresh() {

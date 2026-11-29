@@ -1,8 +1,46 @@
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::{Any, TypeId};
 use core::hash::Hash;
 use cubecl_environment::collections::HashMap;
+use cubecl_environment::sync::{Mutex, RwLock};
+
+trait DeviceSets: Send + Sync {
+    fn release(&self, id: &dyn Any);
+}
+
+static INITIALIZERS: Mutex<Vec<Weak<dyn DeviceSets>>> = Mutex::new(Vec::new());
+
+/// Release the candidate sets built for `id` across autotune call sites.
+/// Call this after the device's last use and before shutting down its runtime.
+/// A set can capture a compute client. Outstanding callers keep their own
+/// references, and the next initialization for this ID builds a fresh set.
+/// Measured tuning results and other devices' sets are preserved.
+pub fn release_device_tunables<ID: 'static>(id: &ID) {
+    let initializers: Vec<_> = INITIALIZERS
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for initializer in initializers {
+        initializer.release(id);
+    }
+}
+
+impl<ID: Eq + Send + Sync + 'static> DeviceSets for RwLock<SetInitializer<ID>> {
+    fn release(&self, id: &dyn Any) {
+        if let Some(id) = id.downcast_ref::<ID>() {
+            // Captured values can call back into a tuner from their destructor.
+            let closed: Vec<_> = self
+                .write()
+                .sets
+                .iter_mut()
+                .flat_map(|sets| sets.extract_if(|(_, device), _| device == id))
+                .collect();
+            drop(closed);
+        }
+    }
+}
 
 /// Initializes the tunable sets of a [`LocalTuner`](crate::tune::LocalTuner). Keyed by device as
 /// well as initializer: a set is built from the device it will run on — its client, its hardware
@@ -16,6 +54,18 @@ pub struct SetInitializer<ID> {
 impl<ID: Hash + Eq> SetInitializer<ID> {
     pub const fn new() -> Self {
         Self { sets: None }
+    }
+
+    pub fn registered() -> Arc<RwLock<Self>>
+    where
+        ID: Send + Sync + 'static,
+    {
+        let sets = Arc::new(RwLock::new(Self::new()));
+        let erased: Arc<dyn DeviceSets> = sets.clone();
+        let mut initializers = INITIALIZERS.lock();
+        initializers.retain(|entry| entry.strong_count() != 0);
+        initializers.push(Arc::downgrade(&erased));
+        sets
     }
 
     /// The set built for `key`, if one was.

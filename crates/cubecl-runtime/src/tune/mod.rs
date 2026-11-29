@@ -60,6 +60,7 @@ pub use cubecl_common::work::Work;
 pub use device_access::TuneDeviceAccess;
 pub use error::AutotuneError;
 pub use execute::local_tuner::LocalTuner;
+pub use execute::set_initializer::release_device_tunables;
 pub use hook::evictor::Evictor;
 pub use hook::input_generator::InputGenerator;
 pub use hook::key_generator::KeyGenerator;

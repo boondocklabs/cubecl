@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::TypeId;
 use core::hash::Hash;
-use cubecl_environment::sync::{Mutex, RwLock};
+use cubecl_environment::sync::{Mutex, Once, RwLock};
 
 use crate::client::Client;
 use crate::tune::cache::tracker::TuneAnswer;
@@ -17,7 +17,7 @@ use crate::tune::{
 pub struct TuneExecutor<AK: AutotuneKey, ID> {
     name: &'static str,
     tuners: Mutex<TunerOpener<AK, ID>>,
-    sets: RwLock<SetInitializer<ID>>,
+    sets: Once<Arc<RwLock<SetInitializer<ID>>>>,
 }
 
 impl<AK: AutotuneKey, ID: Hash + Eq + Clone> TuneExecutor<AK, ID> {
@@ -25,23 +25,25 @@ impl<AK: AutotuneKey, ID: Hash + Eq + Clone> TuneExecutor<AK, ID> {
         Self {
             name,
             tuners: Mutex::new(TunerOpener::new()),
-            sets: RwLock::new(SetInitializer::new()),
+            sets: Once::new(),
         }
     }
 
     /// [`LocalTuner::init`](crate::tune::LocalTuner::init).
     pub fn init<I, Out, Id, F>(&self, id: &ID, init_set: F) -> Arc<TunableSet<AK, I, Out, Id>>
     where
+        ID: Send + Sync + 'static,
         F: Fn() -> TunableSet<AK, I, Out, Id> + 'static + Send + Sync,
         Id: Send + Sync + 'static,
         I: TuneInputs,
         Out: AutotuneOutput,
     {
         let key = (TypeId::of::<F>(), id.clone());
-        if let Some(set) = self.sets.read().cached(&key) {
+        let sets = self.sets.call_once(SetInitializer::registered);
+        if let Some(set) = sets.read().cached(&key) {
             return set;
         }
-        self.sets.write().initialize(key, init_set)
+        sets.write().initialize(key, init_set)
     }
 
     /// [`LocalTuner::winner_identity`](crate::tune::LocalTuner::winner_identity).
@@ -70,8 +72,11 @@ impl<AK: AutotuneKey, ID: Hash + Eq + Clone> TuneExecutor<AK, ID> {
     pub fn clear(&self) {
         // Dropped after unlocking: a captured value's drop may call back into this tuner.
         let closed = {
-            let mut sets = self.sets.write();
-            (self.tuners.lock().close(), sets.close())
+            let mut sets = self.sets.get().map(|sets| sets.write());
+            (
+                self.tuners.lock().close(),
+                sets.as_mut().map(|sets| sets.close()),
+            )
         };
         core::mem::drop(closed);
     }
